@@ -69,6 +69,8 @@ def _active_width(reference: FrameReference, detector: int, image_width: int) ->
 
 class FlatFielding(PipelineStage):
     name = "flat_fielding"
+    cache_header_keyword = "FLATCOR"
+    cache_forbidden_header_keywords = ("SKYSUB", "ASTROMET")
 
     def __init__(
         self,
@@ -110,6 +112,9 @@ class FlatFielding(PipelineStage):
             return corrected
 
         result = frame.map_extensions(divide)
+        primary = frame.header.copy()
+        primary["FLATCOR"] = (True, "Flat field applied by NEWHOPE")
+        result = result._replace(list(result.extensions), header=primary)
         logger.debug("Flat-field correction finished for %s", frame.path.name)
         return result
 
@@ -161,12 +166,7 @@ class FlatFielding(PipelineStage):
         flat_dir = self._configured_flat_dir()
         pending_filters = set()
         for frame in frames:
-            output_path = self._output_path(frame)
-            if (
-                state.is_done(frame.frame_id, self.name)
-                and output_path is not None
-                and output_path.is_file()
-            ):
+            if self._restore_cached(frame, state) is not None:
                 continue
             pending_filters.add(_normalize_filter(frame.filt))
         filters = sorted(pending_filters)

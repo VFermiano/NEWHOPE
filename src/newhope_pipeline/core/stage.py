@@ -4,15 +4,15 @@ Subclasses implement `process(frame) -> Frame` only. Checkpointing,
 parallel execution, timeout handling, and per-frame error capture are
 handled uniformly here so no individual stage reimplements them.
 
-Persistence: if `stage.output_dir` is set (the CLI sets it to
-``<run>/processed/<stage name>``), every successful result is written there
-as a MEF file and recorded in the manifest. Reference inputs are loaded in
-the worker and their output is written there before only metadata is returned,
-so the next stage reads the processed product without retaining previous
-arrays. On resume, a valid cached product is checked from its headers and
-reused without loading the raw image. With `output_dir = None`, direct stage
-use stays in memory; `Pipeline` assigns persistent stage directories when its
-input is a collection of references.
+Persistence: if `stage.output_dir` is set, every successful result is written
+there as a MEF file and recorded in the manifest. Reference inputs are loaded
+in the worker and their output is written before only metadata is returned, so
+the next stage reads a processed product without retaining previous arrays.
+The CLI can point consecutive image stages at the same directory to atomically
+replace the working MEF. On resume, cached products are checked from their
+headers before reuse. With `output_dir = None`, direct stage use stays in
+memory; `Pipeline` assigns persistent stage directories when its input is a
+collection of references.
 """
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 class PipelineStage(ABC):
     name: str = "unnamed_stage"
     output_dir: Optional[Path] = None
+    cache_header_keyword: str | None = None
+    cache_forbidden_header_keywords: tuple[str, ...] = ()
 
     def __init__(
         self,
@@ -93,16 +95,42 @@ class PipelineStage(ABC):
             return None
         logger.debug("%s: restoring cached result for %s from %s", self.name, frame.frame_id, out)
         try:
+            restored = FrameReference.from_fits(out, expected_extensions=frame.n_ext)
+            if restored.shapes != frame.shapes:
+                raise ValueError(f"cached extension shapes {restored.shapes} do not match {frame.shapes}")
+            if self.cache_header_keyword and not _header_is_true(
+                restored.header.get(self.cache_header_keyword, False)
+            ):
+                logger.info(
+                    "%s: cached product for %s is not marked %s; reprocessing",
+                    self.name,
+                    frame.frame_id,
+                    self.cache_header_keyword,
+                )
+                return None
+            later_marker = next(
+                (
+                    keyword
+                    for keyword in self.cache_forbidden_header_keywords
+                    if _header_is_true(restored.header.get(keyword, False))
+                ),
+                None,
+            )
+            if later_marker:
+                logger.info(
+                    "%s: cached product for %s already includes later stage %s; reprocessing",
+                    self.name,
+                    frame.frame_id,
+                    later_marker,
+                )
+                return None
+            restored.frame_id = frame.frame_id
+            restored.status = dict(frame.status)
             if isinstance(frame, FrameReference):
-                restored = FrameReference.from_fits(out, expected_extensions=frame.n_ext)
-                if restored.shapes != frame.shapes:
-                    raise ValueError(f"cached extension shapes {restored.shapes} do not match {frame.shapes}")
-                restored.frame_id = frame.frame_id
                 return restored
             restored_frame = Frame.from_fits(out, expected_extensions=frame.n_ext)
-            if restored_frame.shapes != frame.shapes:
-                raise ValueError(f"cached extension shapes {restored_frame.shapes} do not match {frame.shapes}")
             restored_frame.frame_id = frame.frame_id
+            restored_frame.status = dict(frame.status)
             return restored_frame
         except Exception:
             logger.exception("%s: cached output for %s is invalid; reprocessing", self.name, frame.frame_id)
@@ -253,3 +281,9 @@ class PipelineStage(ABC):
             monotonic() - started,
         )
         return output
+
+
+def _header_is_true(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().casefold() in {"true", "t", "yes", "y", "1"}

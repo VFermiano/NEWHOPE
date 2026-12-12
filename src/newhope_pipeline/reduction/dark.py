@@ -31,6 +31,8 @@ _DETECTORS = (1, 2, 3, 4)
 
 class DarkSubtraction(PipelineStage):
     name = "dark_subtraction"
+    cache_header_keyword = "DARKSUB"
+    cache_forbidden_header_keywords = ("FLATCOR", "SKYSUB", "ASTROMET")
 
     def __init__(
         self,
@@ -70,6 +72,9 @@ class DarkSubtraction(PipelineStage):
             return ext.data - master
 
         result = frame.map_extensions(subtract)
+        primary = frame.header.copy()
+        primary["DARKSUB"] = (True, "Dark current subtracted by NEWHOPE")
+        result = result._replace(list(result.extensions), header=primary)
         logger.debug("Dark subtraction finished for %s", frame.path.name)
         return result
 
@@ -102,12 +107,7 @@ class DarkSubtraction(PipelineStage):
 
         prepared: set[_DarkKey] = set()
         for frame in frames:
-            output_path = self._output_path(frame)
-            if (
-                state.is_done(frame.frame_id, self.name)
-                and output_path is not None
-                and output_path.is_file()
-            ):
+            if self._restore_cached(frame, state) is not None:
                 continue
             try:
                 target = self._frame_dark_key(frame)

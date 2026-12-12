@@ -28,9 +28,12 @@ stage overrides ``run`` and works on the whole collection at once.
 from __future__ import annotations
 
 import logging
+import shutil
+import tempfile
 import warnings
 from collections import defaultdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 from time import monotonic
 from typing import Optional, Sequence
 
@@ -234,6 +237,8 @@ def obs_time_seconds(frame: Frame) -> float:
 # --------------------------------------------------------------------------
 class SkySubtraction(PipelineStage):
     name = "sky_subtraction"
+    cache_header_keyword = "SKYSUB"
+    cache_forbidden_header_keywords = ("ASTROMET",)
 
     def __init__(
         self,
@@ -254,8 +259,29 @@ class SkySubtraction(PipelineStage):
     # ------------------------------------------------------------------ run
     def run(self, frames: FrameCollection, state: PipelineState) -> FrameCollection:
         pool = list(frames)
+        if not pool:
+            return FrameCollection()
         if all(isinstance(frame, FrameReference) for frame in pool):
-            return self._run_references(pool, state)
+            self._ensure_reference_persistence(frames, state)
+            # Sky frames are neighbors for one another. Keep a temporary,
+            # immutable input snapshot while target outputs replace the shared
+            # processed MEFs, so an earlier target cannot alter a later sky.
+            assert self.output_dir is not None
+            with tempfile.TemporaryDirectory(
+                prefix=".sky-inputs-", dir=Path(self.output_dir)
+            ) as temporary_dir:
+                snapshot_dir = Path(temporary_dir)
+                snapshot_pool = []
+                for frame in pool:
+                    snapshot_path = snapshot_dir / frame.path.name
+                    shutil.copy2(frame.path, snapshot_path)
+                    snapshot = FrameReference.from_fits(
+                        snapshot_path, expected_extensions=frame.n_ext
+                    )
+                    snapshot.frame_id = frame.frame_id
+                    snapshot.status = dict(frame.status)
+                    snapshot_pool.append(snapshot)
+                return self._run_references(snapshot_pool, state)
         return self._run_loaded(pool, state)
 
     def _run_loaded(self, pool: list[FrameLike], state: PipelineState) -> FrameCollection:
