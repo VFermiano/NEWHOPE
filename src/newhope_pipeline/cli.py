@@ -113,6 +113,35 @@ def _resolve_target(
     return proposal, night
 
 
+def _remove_legacy_stage_images(
+    processed_dir: Path, frames: FrameCollection, successful_frame_ids: set[str]
+) -> None:
+    """Remove superseded per-stage MEFs for exposures with successful stacks."""
+    legacy_stage_dirs = (
+        "dark_subtraction",
+        "flat_fielding",
+        "sky_subtraction",
+        "astrometric_calibration",
+    )
+    removed = 0
+    for frame in frames:
+        if frame.frame_id not in successful_frame_ids:
+            continue
+        for stage_name in legacy_stage_dirs:
+            product = Path(processed_dir) / stage_name / frame.path.name
+            try:
+                if product.is_file():
+                    product.unlink()
+                    product.with_suffix(product.suffix + ".astrometry.json").unlink(
+                        missing_ok=True
+                    )
+                    removed += 1
+            except OSError:
+                logger.exception("Could not remove superseded intermediate %s", product)
+    if removed:
+        logger.info("Removed %d superseded per-stage MEF copy/copies", removed)
+
+
 @app.command()
 def download(
     night: str = typer.Option(None, "--night", help="Observing night, YYYY-MM-DD"),
@@ -418,9 +447,19 @@ def run(
             )
         )
         for stage in stages:
-            stage.output_dir = paths.output_dir / stage.name
+            if stage.name == "stacking":
+                stage.output_dir = paths.output_dir / stage.name
+                stage.cleanup_input_dir = paths.output_dir
+            elif stage.name in {"psf_photometry", "vvv_calibration"}:
+                # Catalogs remain grouped by stage; these stages pass the MEF
+                # through without writing another image copy.
+                stage.output_dir = paths.output_dir / stage.name
+            else:
+                # Reduction and astrometry replace the previous working MEF
+                # atomically, keeping one persistent processed image set.
+                stage.output_dir = paths.output_dir
         logger.info(
-            "Stage outputs are stored under %s; frame batch size=%d, worker count=%d",
+            "Working MEFs are stored in %s; stack products and stage artifacts use subdirectories; frame batch size=%d, worker count=%d",
             paths.output_dir,
             selected_batch_size,
             worker_count,
@@ -428,6 +467,11 @@ def run(
 
         pipeline = Pipeline(stages, manifest_path=paths.manifest_path)
         result = pipeline.run(science_frames)
+        _remove_legacy_stage_images(
+            paths.output_dir,
+            science_frames,
+            {frame.frame_id for frame in result},
+        )
         n_failed = len(science_frames) - len(result)
         logger.info(
             "Run summary: successful=%d/%d, failed=%d, manifest=%s, outputs=%s",
@@ -476,8 +520,8 @@ def stack(
 ) -> None:
     """Astrometrically calibrate and stack completed sky-subtraction products.
 
-    This command reads only processed/sky_subtraction/ and does not rerun
-    dark subtraction, flat fielding, or sky subtraction.
+    This command reads the current working MEFs in processed/ and does not
+    rerun dark subtraction, flat fielding, or sky subtraction.
     """
     _force_message()
     config = PipelineConfig.from_yaml(config_path)
@@ -490,10 +534,10 @@ def stack(
     try:
         check_astrometry_tools(config.astrometry)
         check_stacking_tools(config.stacking)
-        input_dir = paths.output_dir / "sky_subtraction"
+        input_dir = paths.output_dir
         if not input_dir.is_dir():
             raise typer.BadParameter(
-                f"Sky-subtraction products were not found in {input_dir}. Run `newhope-pipeline run` first."
+                f"Processed working images were not found in {input_dir}. Run `newhope-pipeline run` first."
             )
         frames = FrameCollection.from_directory(
             input_dir, expected_extensions=config.n_extensions
@@ -521,9 +565,13 @@ def stack(
                 batch_size=selected_batch_size,
             ),
         ]
-        for stage in stages:
-            stage.output_dir = paths.output_dir / stage.name
+        stages[0].output_dir = paths.output_dir
+        stages[1].output_dir = paths.output_dir / stages[1].name
+        stages[1].cleanup_input_dir = paths.output_dir
         result = Pipeline(stages, manifest_path=paths.manifest_path).run(frames)
+        _remove_legacy_stage_images(
+            paths.output_dir, frames, {frame.frame_id for frame in result}
+        )
         failed = len(frames) - len(result)
         typer.echo(
             f"Stacking complete: {len(result)}/{len(frames)} frames included in valid detector stacks."
@@ -567,7 +615,11 @@ def photometry(
         None, "--workers", min=1, help="Worker processes (default: config n_workers)"
     ),
 ) -> None:
-    """Run PSF photometry and local VVV calibration on astrometric MEF products."""
+    """Run photometry before successful stacking removes the astrometric MEFs.
+
+    To include photometry in a complete run, enable it in the configuration so
+    the catalogs are written before stacking.
+    """
     _force_message()
     config = PipelineConfig.from_yaml(config_path)
     worker_count = workers if workers is not None else config.n_workers
@@ -578,10 +630,11 @@ def photometry(
     handlers = _setup_logging(verbose=verbose, log_file=selected_log_file)
     try:
         check_photometry_tools(config.photometry, config.astrometry)
-        input_dir = paths.output_dir / "astrometric_calibration"
+        input_dir = paths.output_dir
         if not input_dir.is_dir():
             raise typer.BadParameter(
-                f"Astrometric products were not found in {input_dir}. Run `newhope-pipeline stack` first."
+                f"Astrometric working MEFs were not found in {input_dir}. Enable photometry during `run` "
+                "to process them before successful stacking removes them."
             )
         frames = FrameCollection.from_directory(
             input_dir, expected_extensions=config.n_extensions

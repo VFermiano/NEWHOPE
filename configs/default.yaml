@@ -27,9 +27,20 @@ astrometry:
   detection_minimum_area: 5
   scamp_executable: scamp
   scamp_config_path: configs/scamp/default.scamp
-  reference_catalog: GAIA-EDR3
-  # For reference_catalog: FILE, set the local SCAMP reference catalog here.
-  # reference_catalog_path: data/calib/astrometric_catalog.fits
+  reference_catalog: FILE #GAIA-EDR3
+  # To build a local per-detector Gaia DR3 catalogue through ESA TAP, set
+  # reference_catalog: FILE and enabled: true below. Install with .[gaia].
+  # Or leave enabled false and set reference_catalog_path to a prebuilt FITS_LDAC file.
+  # reference_catalog_path: data/calib/astrometric_catalog.cat
+  gaia_reference:
+    enabled: true
+    input_table: null       # Existing Gaia DR3 FITS/ECSV table for offline use
+    margin_arcmin: 2.0
+    epoch: null             # null keeps Gaia's 2016.0 epoch for SCAMP proper-motion propagation
+    gmin: 10.0
+    gmax: 19.0
+    ruwe_max: 1.4
+    min_error_mas: 1.0
   scamp_parameters: {}
   timeout_seconds: 120
   keep_intermediates: true

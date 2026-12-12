@@ -17,9 +17,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-cov", "black", "ruff"]
+gaia = ["astroquery"]
 
 [project.scripts]
 newhope-pipeline = "newhope_pipeline.cli:app"
+gaia-reference = "newhope_pipeline.astrometry.gaia_reference:main"
 
 [build-system]
 requires = ["setuptools>=68", "wheel"]

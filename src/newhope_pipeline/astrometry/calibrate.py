@@ -21,6 +21,7 @@ from ..core.exceptions import AstrometryError, PipelineError
 from ..core.frame import Extension, Frame, FrameLike, FrameReference
 from ..core.stage import PipelineStage
 from ..core.state import PipelineState
+from . import gaia_reference
 from . import scamp_wrapper
 from .source_extractor import run_sextractor
 
@@ -423,6 +424,14 @@ class AstrometricCalibration(PipelineStage):
                 for path in (cfg.sextractor_executable, cfg.scamp_executable)
             ],
             "reference_catalog_path": _file_stamp(cfg.reference_catalog_path),
+            "gaia_reference_input_table": _file_stamp(
+                cfg.gaia_reference.input_table
+            ),
+            "gaia_reference_implementation": (
+                _file_stamp(Path(gaia_reference.__file__))
+                if cfg.gaia_reference.enabled
+                else None
+            ),
         }
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, default=str).encode()
@@ -509,6 +518,73 @@ class AstrometricCalibration(PipelineStage):
             )
         )
 
+    def _build_gaia_reference_catalog(
+        self, source_catalog: Path, work_dir: Path
+    ) -> Path:
+        """Build or reuse a local Gaia catalogue covering this detector."""
+        settings = self.config.gaia_reference
+        reference_path = work_dir / "gaia_reference.cat"
+        metadata_path = work_dir / "gaia_reference.json"
+        input_table = settings.input_table
+        signature = hashlib.sha256(
+            json.dumps(
+                {
+                    "source_catalog": _file_stamp(source_catalog),
+                    "settings": settings.model_dump(mode="json"),
+                    "input_table": _file_stamp(input_table),
+                    "implementation": _file_stamp(Path(gaia_reference.__file__)),
+                },
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest()
+        if (
+            self.config.reuse_intermediates
+            and reference_path.is_file()
+            and metadata_path.is_file()
+        ):
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if (
+                    metadata.get("signature") == signature
+                    and metadata.get("catalog") == _file_stamp(reference_path)
+                ):
+                    return reference_path
+            except (OSError, ValueError):
+                pass
+
+        reference_path.unlink(missing_ok=True)
+        metadata_path.unlink(missing_ok=True)
+        try:
+            center, radius_deg = gaia_reference.field_from_ldac(
+                source_catalog, settings.margin_arcmin
+            )
+            count = gaia_reference.make_reference_catalog(
+                reference_path,
+                center,
+                radius_deg,
+                epoch=settings.epoch,
+                gmin=settings.gmin,
+                gmax=settings.gmax,
+                ruwe_max=settings.ruwe_max,
+                min_error_mas=settings.min_error_mas,
+                input_table=input_table,
+            )
+        except gaia_reference.GaiaReferenceError as exc:
+            raise AstrometryError(
+                "Could not build Gaia reference catalogue for "
+                f"{source_catalog.name}: {exc}"
+            ) from exc
+        _json_write(
+            metadata_path,
+            {
+                "signature": signature,
+                "catalog": _file_stamp(reference_path),
+                "source_count": count,
+            },
+        )
+        return reference_path
+
     def _process_extension(self, frame: Frame, extension: Extension) -> fits.Header:
         cfg: AstrometryConfig = self.config
         label = f"{frame.path.name}[{extension.index}:{extension.header.get('DETECTOR', extension.name)}]"
@@ -573,6 +649,12 @@ class AstrometricCalibration(PipelineStage):
                 )
             _json_write(catalog_meta, {"signature": input_signature})
 
+        local_reference_path = (
+            self._build_gaia_reference_catalog(catalog_path, work_dir)
+            if cfg.gaia_reference.enabled
+            else None
+        )
+
         scamp_signature = hashlib.sha256(
             json.dumps(
                 {
@@ -581,6 +663,8 @@ class AstrometricCalibration(PipelineStage):
                     "executable": _executable_stamp(cfg.scamp_executable),
                     "reference_catalog": cfg.reference_catalog,
                     "reference_catalog_path": _file_stamp(cfg.reference_catalog_path),
+                    "generated_reference_catalog": _file_stamp(local_reference_path),
+                    "gaia_reference": cfg.gaia_reference.model_dump(mode="json"),
                     "parameters": cfg.scamp_parameters,
                 },
                 sort_keys=True,
@@ -601,8 +685,15 @@ class AstrometricCalibration(PipelineStage):
             head_meta.unlink(missing_ok=True)
             (work_dir / "scamp.xml").unlink(missing_ok=True)
             parameters = dict(cfg.scamp_parameters)
-            parameters["ASTREF_CATALOG"] = cfg.reference_catalog
-            if cfg.reference_catalog_path is not None:
+            parameters["ASTREF_CATALOG"] = (
+                "FILE" if local_reference_path is not None else cfg.reference_catalog
+            )
+            if local_reference_path is not None:
+                parameters["ASTREFCAT_NAME"] = str(local_reference_path.resolve())
+                parameters["ASTREFMAG_LIMITS"] = (
+                    f"{cfg.gaia_reference.gmin},{cfg.gaia_reference.gmax}"
+                )
+            elif cfg.reference_catalog_path is not None:
                 parameters["ASTREFCAT_NAME"] = str(
                     cfg.reference_catalog_path.expanduser().resolve()
                 )
@@ -657,13 +748,47 @@ def check_astrometry_tools(config: AstrometryConfig) -> None:
         if not Path(path).expanduser().is_file():
             raise AstrometryError(f"{label} does not exist: {path}")
     scamp_wrapper.validate_reference_catalog(
-        config.scamp_executable, config.reference_catalog
+        config.scamp_executable,
+        "FILE" if config.gaia_reference.enabled else config.reference_catalog,
     )
-    if config.reference_catalog.strip().upper() == "FILE" and (
-        config.reference_catalog_path is None
-        or not config.reference_catalog_path.expanduser().is_file()
+    if (
+        config.gaia_reference.enabled
+        and config.reference_catalog.strip().upper() != "FILE"
+    ):
+        raise AstrometryError(
+            "astrometry.gaia_reference.enabled requires "
+            "astrometry.reference_catalog: FILE"
+        )
+    if config.gaia_reference.enabled and config.reference_catalog_path is not None:
+        raise AstrometryError(
+            "Set either astrometry.gaia_reference.enabled or a static "
+            "astrometry.reference_catalog_path, not both"
+        )
+    if (
+        config.reference_catalog.strip().upper() == "FILE"
+        and not config.gaia_reference.enabled
+        and (
+            config.reference_catalog_path is None
+            or not config.reference_catalog_path.expanduser().is_file()
+        )
     ):
         raise AstrometryError(
             "astrometry.reference_catalog is FILE, but astrometry.reference_catalog_path "
             "does not point to an existing SCAMP reference catalog"
         )
+    if config.gaia_reference.enabled and config.gaia_reference.input_table is not None:
+        if not config.gaia_reference.input_table.expanduser().is_file():
+            raise AstrometryError(
+                "astrometry.gaia_reference.input_table does not exist: "
+                f"{config.gaia_reference.input_table}"
+            )
+    elif config.gaia_reference.enabled:
+        try:
+            import astroquery.gaia  # noqa: F401
+        except ImportError as exc:
+            raise AstrometryError(
+                "astrometry.gaia_reference.enabled needs astroquery to query "
+                "the ESA Gaia archive; "
+                'install it with `pip install -e ".[gaia]"` or set '
+                "astrometry.gaia_reference.input_table to a local Gaia table"
+            ) from exc

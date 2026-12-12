@@ -193,6 +193,7 @@ class ImageStacking(PipelineStage):
             timeout=config.timeout_seconds,
             batch_size=batch_size,
         )
+        self.cleanup_input_dir: Path | None = None
 
     def process(self, frame):
         raise AstrometryError(
@@ -727,6 +728,22 @@ class ImageStacking(PipelineStage):
             "groups": group_manifest,
         }
         _json_write(self._manifest_path(), manifest)
+        if self.cleanup_input_dir is not None:
+            cleanup_root = Path(self.cleanup_input_dir).resolve()
+            for frame in successful:
+                try:
+                    source_path = frame.path.resolve()
+                    if source_path.parent != cleanup_root:
+                        continue
+                    source_path.unlink(missing_ok=True)
+                    source_path.with_suffix(source_path.suffix + ".astrometry.json").unlink(
+                        missing_ok=True
+                    )
+                except OSError:
+                    logger.exception(
+                        "Could not remove successfully stacked intermediate %s",
+                        frame.path,
+                    )
         logger.info(
             "Stacking complete: %d/%d frames successful, %d failed, elapsed=%.1fs; products=%s",
             len(successful),

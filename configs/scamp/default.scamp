@@ -1,13 +1,13 @@
 # SCAMP astrometric calibration defaults for NEWFIRM detector images.
 # GAIA-EDR3 is queried as the absolute reference catalog. Network access to
 # the configured SCAMP reference service is required unless using FILE.
-# CfA VizieR mirror. The pipeline relays requests with a User-Agent and
-# retries the official CDS service if this mirror is unavailable.
+# CfA is tried first; the pipeline relays requests with a User-Agent and
+# fails over to the IDIA VizieR mirror if needed while CDS Strasbourg is down.
 REF_SERVER             vizier.cfa.harvard.edu
-REF_TIMEOUT             15
+REF_TIMEOUT             40
 ASTREF_CATALOG         GAIA-EDR3
 ASTREF_BAND            DEFAULT
-ASTREFMAG_LIMITS       -99.0,99.0
+ASTREFMAG_LIMITS       10.0,19.0
 CENTROID_KEYS          XWIN_IMAGE,YWIN_IMAGE
 CENTROIDERR_KEYS       ERRAWIN_IMAGE,ERRBWIN_IMAGE,ERRTHETAWIN_IMAGE
 DISTORT_KEYS           XWIN_IMAGE,YWIN_IMAGE

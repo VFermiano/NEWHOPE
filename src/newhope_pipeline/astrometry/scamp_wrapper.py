@@ -25,7 +25,27 @@ _CATALOG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 _SCAMP_PARAMETER = re.compile(r"^\s*([A-Za-z0-9_]+)\s+(.+?)\s*$")
 _SERVER_HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]*$")
 _VIZIER_USER_AGENT = "NEWHOPE-pipeline/1.0 (SCAMP reference-catalog relay)"
-_VIZIER_FALLBACK_SERVERS = ("vizier.cds.unistra.fr", "vizier.cfa.harvard.edu")
+# CDS currently recommends these mirrors while its Strasbourg services are
+# degraded. Keep the configured REF_SERVER first, then try the other mirrors.
+# Tip: set REF_SERVER in the SCAMP config to a mirror that is known to work
+# (e.g. vizier.cfa.harvard.edu) so a dead Strasbourg host is not tried first.
+_VIZIER_FALLBACK_SERVERS = ("vizier.cfa.harvard.edu", "vizier.idia.ac.za")
+# Per-request timeout (seconds) used by the relay when REF_TIMEOUT is not set in
+# the SCAMP config. Kept well below the total SCAMP timeout so that one dead
+# mirror cannot consume the whole budget before the fallback mirrors are tried.
+_DEFAULT_REFERENCE_REQUEST_TIMEOUT = 20.0
+# Bytes read from a mirror response before it is validated. The VizieR TSV
+# header (the "#" comment block) can be long, so this must be generous.
+_RELAY_PREFIX_BYTES = 65536
+_GAIA_FILE_REFERENCE_KEYS = {
+    "ASTREFCENT_KEYS": "X_WORLD,Y_WORLD",
+    "ASTREFERR_KEYS": "ERRA_WORLD,ERRB_WORLD,ERRTHETA_WORLD",
+    "ASTREFPROP_KEYS": "PMALPHA_J2000,PMDELTA_J2000",
+    "ASTREFPROPERR_KEYS": "PMALPHAERR_J2000,PMDELTAERR_J2000",
+    "ASTREFMAG_KEY": "MAG",
+    "ASTREFMAGERR_KEY": "MAGERR",
+    "ASTREFOBSDATE_KEY": "OBSDATE",
+}
 
 
 def output_tail(
@@ -188,12 +208,21 @@ def _reference_timeout(
     parameters: dict[str, str | int | float],
     pipeline_timeout: float,
 ) -> float:
+    """Per-request timeout for the relay.
+
+    Uses REF_TIMEOUT from the SCAMP configuration when set; otherwise a short
+    default, so that a single unresponsive mirror cannot use up the whole SCAMP
+    time budget before the fallback mirrors are tried. Never exceeds the total
+    pipeline timeout.
+    """
     configured = _configured_parameter(config_path, parameters, "REF_TIMEOUT")
     try:
-        seconds = float(configured) if configured is not None else 0
+        seconds = float(configured) if configured is not None else 0.0
     except ValueError:
-        seconds = 0
-    return min(seconds, pipeline_timeout) if seconds > 0 else pipeline_timeout
+        seconds = 0.0
+    if seconds <= 0:
+        seconds = _DEFAULT_REFERENCE_REQUEST_TIMEOUT
+    return min(seconds, pipeline_timeout)
 
 
 @contextmanager
@@ -211,6 +240,7 @@ def _vizier_user_agent_relay(
     class RelayHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
             failures: list[str] = []
+            logger.info("VizieR relay received request: %s", self.path[:160])
             for host in servers:
                 response = None
                 for scheme in ("https", "http"):
@@ -230,7 +260,7 @@ def _vizier_user_agent_relay(
                     continue
                 with response:
                     status = getattr(response, "status", 200)
-                    prefix = response.read(4096)
+                    prefix = response.read(_RELAY_PREFIX_BYTES)
                     if status != 200 or not prefix.startswith(b"#"):
                         failures.append(
                             f"{host}: HTTP {status}, invalid VizieR response "
@@ -265,6 +295,9 @@ def _vizier_user_agent_relay(
                     ):
                         failures.append(f"{host}: VizieR returned no catalog rows")
                         continue
+                    logger.info(
+                        "VizieR relay served %s from %s", self.path[:80], host
+                    )
                     self.send_response(status)
                     for header in ("Content-Type", "Content-Length"):
                         value = response.headers.get(header)
@@ -333,6 +366,15 @@ def run_scamp(
             command_parameters[key] = validate_reference_catalog(
                 executable_path, str(value)
             )
+    if (
+        (_configured_parameter(config_path, command_parameters, "ASTREF_CATALOG") or "")
+        .strip()
+        .upper()
+        == "FILE"
+    ):
+        for key, value in _GAIA_FILE_REFERENCE_KEYS.items():
+            if _configured_parameter(config_path, command_parameters, key) is None:
+                command_parameters[key] = value
     reference_servers = _reference_servers(config_path, command_parameters)
     relay = (
         _vizier_user_agent_relay(
@@ -345,10 +387,14 @@ def run_scamp(
     try:
         with relay as local_server:
             if local_server:
+                # SCAMP takes the host and the port as two separate parameters;
+                # a "host:port" string in REF_SERVER is not reliably parsed.
+                relay_host, relay_port = local_server.rsplit(":", 1)
                 for key in tuple(command_parameters):
-                    if key.upper() == "REF_SERVER":
+                    if key.upper() in {"REF_SERVER", "REF_PORT"}:
                         del command_parameters[key]
-                command_parameters["REF_SERVER"] = local_server
+                command_parameters["REF_SERVER"] = relay_host
+                command_parameters["REF_PORT"] = relay_port
                 logger.debug(
                     "Relaying SCAMP VizieR requests to %s with a User-Agent",
                     ", ".join(reference_servers),

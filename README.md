@@ -100,14 +100,19 @@ newhope-pipeline run \
     --verbose
 ```
 
-Reduction and astrometry stages write MEFs to `<run>/processed/<stage name>/`
-(`dark_subtraction`, `flat_fielding`, `sky_subtraction`, and
-`astrometric_calibration`). Stacking writes one detector image per compatible
-science group under `processed/stacking/` and records frame status in
-`pipeline_state.json`. Re-running resumes from valid products. Astrometry and
-stack caches include input file metadata and relevant configuration; changed
-inputs or settings trigger recalibration or restacking. The command exits with
-code 1 if any frame fails in any stage.
+Dark subtraction, flat fielding, sky subtraction, and astrometric calibration
+share one working MEF per exposure directly under `<run>/processed/`. Each
+stage atomically replaces that file, while raw MEFs stay untouched in `raw/`.
+Sky subtraction uses a temporary input snapshot so an exposure remains
+unchanged while it contributes to other exposures' sky estimates. After all
+detector stacks for an exposure succeed, stacking removes its working MEF and
+astrometry sidecar. Matching MEFs from earlier per-stage output folders are
+also removed for successfully stacked exposures. Failed stack inputs remain
+available for retry. Final detector stacks are written under
+`processed/stacking/`; calibration masters,
+photometry catalogs, and stack metadata remain in their own artifact folders.
+The manifest records stage status. The command exits with code 1 if any frame
+fails in any stage.
 
 `FrameCollection.from_directory()` discovers header-only `FrameReference` objects;
 pixel arrays are loaded only when a stage needs them. Independent stages load a frame
@@ -192,8 +197,8 @@ live under `reduction.sky` in the config (`SkyConfig`). A frame with fewer than
 ## Astrometry and stacking
 
 The full `run` command continues from sky subtraction through astrometry and
-stacking. The standalone command runs only those final steps on products already
-written under `processed/sky_subtraction/`:
+stacking. The standalone command runs only those final steps on current working
+MEFs in `processed/`:
 
 ```bash
 newhope-pipeline stack \
@@ -204,7 +209,7 @@ newhope-pipeline stack \
     --batch-size 1
 ```
 
-`stack` reads only `processed/sky_subtraction/`; it does not run dark, flat, or sky
+`stack` reads only the current MEFs in `processed/`; it does not run dark, flat, or sky
 subtraction. Inputs must have `SKYSUB=True` and compatible filter, target, detector,
 image dimensions, `EXPTIME`, `EXPCOADD`, `COADDS`, and `FSAMPLE` headers. Targets are read from
 `OBJECT`, falling back to `FIELD`, `TARGNAME`, and `OBJNAME`. Detector identity comes
@@ -220,7 +225,7 @@ WCS as the initial solution and matches against GAIA-EDR3 by default. The SCAMP 
 validated and merged into the extension WCS. An image without a usable initial WCS
 or valid SCAMP result fails explicitly; the pipeline does not invent a sky position
 or continue with an arbitrary WCS. Catalogs and `.head` results are kept under
-`processed/astrometric_calibration/intermediates/<frame id>/` by default.
+`processed/intermediates/<frame id>/` by default.
 
 SWarp operates on temporary single-image detector FITS files, not on the empty
 primary HDU or the whole MEF. It writes one final image per filter, target, detector,
@@ -232,9 +237,10 @@ value if a fixed scale is desired. No NEWFIRM pixel scale is hardcoded.
 
 ```text
 <run>/processed/
-    sky_subtraction/                 # sky-subtracted four-extension MEFs
-    astrometric_calibration/          # MEFs with per-extension SCAMP WCS
-        intermediates/<frame id>/     # SExtractor catalogs and SCAMP .head files
+    <exposure>.fits                   # one current working MEF until stacking succeeds
+    intermediates/<frame id>/         # SExtractor catalogs and SCAMP .head files
+    master_darks/                     # generated calibration products
+    master_flats/                     # generated calibration products
     stacking/
         stack_<filter>_<target>_<detector>_ext<index>_<id>.fits
         *.fits.stack.json             # per-stack input mapping and settings
@@ -250,9 +256,35 @@ observing data. If reference-catalog network access is unavailable, set
 with `astrometry.reference_catalog_path`. The SCAMP configuration bounds each
 VizieR request with `REF_TIMEOUT`; if your network can reach a different
 SCAMP-compatible VizieR mirror, set `astrometry.scamp_parameters.REF_SERVER` to
-that host. For remote catalogs, the pipeline relays SCAMP requests through a
-short-lived loopback service that adds a User-Agent header accepted by current
-VizieR mirrors.
+that host. The default tries CfA first and IDIA next, with a short-lived local
+relay adding the User-Agent header current VizieR mirrors expect. The current
+`GAIA-EDR3` selection is available from both [CfA VizieR](https://vizier.cfa.harvard.edu/viz-bin/VizieR?-source=I%2F350)
+and [IDIA VizieR](https://vizier.idia.ac.za/viz-bin/VizieR-3?-source=I%2F350%2Fgaiaedr3).
+The [CDS service notice](https://cds.unistra.fr/) warns that large Gaia DR3
+catalogues are not available on every mirror, so the default stays on EDR3.
+
+For a local Gaia DR3 fallback, the pipeline can build a reference catalogue for
+each detector from the SExtractor FITS_LDAC catalogue, then give that file to
+SCAMP with `ASTREF_CATALOG=FILE`. Set `astrometry.reference_catalog: FILE` and
+`astrometry.gaia_reference.enabled: true`. Install the query dependency with
+`pip install -e ".[gaia]"`; queries use the ESA Gaia archive through TAP. For
+offline operation, set `astrometry.gaia_reference.input_table` to an existing
+Gaia DR3 FITS/ECSV table. The catalogue is cached with the detector's astrometry
+intermediates and rebuilt when its source catalogue or settings change. The
+pipeline supplies the FITS_LDAC column mappings required by SCAMP automatically.
+
+The builder is also available as `gaia-reference` after installation, or as
+`python gaia_reference.py` from this checkout. For example, to build a reusable
+catalogue from a saved SExtractor catalogue:
+
+```bash
+gaia-reference --from-ldac sources.cat --output gaia_ref.cat --epoch 2026.4
+```
+
+Use `astrometry.reference_catalog: FILE` and point
+`astrometry.reference_catalog_path` at the resulting file to use it as a static
+reference catalogue. The same is possible without querying ESA by passing
+`--input-table` to the builder.
 
 SExtractor, SCAMP, and SWarp are external programs and are not installed by the
 Python package. Check availability with `sex -v`, `scamp -v`, and `swarp -v`, then

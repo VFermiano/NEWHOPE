@@ -26,11 +26,21 @@ class Pipeline:
             raise PipelineError("pipeline input cannot mix loaded Frames and FrameReference objects")
         reference_input = input_kinds == {True}
         if reference_input:
+            processed_dir = self.state.manifest_path.parent / "processed"
+            working_image_stages = {
+                "dark_subtraction",
+                "flat_fielding",
+                "sky_subtraction",
+                "astrometric_calibration",
+            }
             for stage in self.stages:
                 if stage.output_dir is None:
-                    stage.output_dir = (
-                        self.state.manifest_path.parent / "processed" / stage.name
-                    )
+                    if stage.name in working_image_stages:
+                        stage.output_dir = processed_dir
+                    else:
+                        stage.output_dir = processed_dir / stage.name
+                    if stage.name == "stacking" and hasattr(stage, "cleanup_input_dir"):
+                        stage.cleanup_input_dir = processed_dir
                     logger.info(
                         "Stage %s has no output directory; persisting reference-based results under %s",
                         stage.name,

@@ -61,6 +61,26 @@ class ReductionConfig(BaseModel):
     sky: SkyConfig = Field(default_factory=SkyConfig)
 
 
+class GaiaReferenceConfig(BaseModel):
+    """Settings for building a per-detector Gaia DR3 reference catalogue."""
+
+    enabled: bool = False
+    # If set, use this downloaded Gaia DR3 table instead of querying ESA TAP.
+    input_table: Path | None = None
+    margin_arcmin: float = Field(2.0, ge=0)
+    epoch: float | None = None
+    gmin: float = 10.0
+    gmax: float = 19.0
+    ruwe_max: float = Field(1.4, gt=0)
+    min_error_mas: float = Field(1.0, gt=0)
+
+    @model_validator(mode="after")
+    def _check_magnitude_range(self) -> "GaiaReferenceConfig":
+        if self.gmin >= self.gmax:
+            raise ValueError("gaia_reference.gmin must be less than gmax")
+        return self
+
+
 class AstrometryConfig(BaseModel):
     scamp_config_path: Path = Path("configs/scamp/default.scamp")
     sextractor_executable: str = "sex"
@@ -70,6 +90,7 @@ class AstrometryConfig(BaseModel):
     scamp_executable: str = "scamp"
     reference_catalog: str = "GAIA-EDR3"
     reference_catalog_path: Path | None = None
+    gaia_reference: GaiaReferenceConfig = Field(default_factory=GaiaReferenceConfig)
     detection_threshold_sigma: float = Field(5.0, gt=0)
     detection_minimum_area: int = Field(5, ge=1)
     scamp_parameters: dict[str, str | int | float] = Field(default_factory=dict)
